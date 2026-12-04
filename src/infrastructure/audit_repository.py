@@ -31,9 +31,10 @@ class AuditEventRow(AuditBase):
 class AuditLogRepository:
     """Append-only. Exposes ONLY append() and read helpers — no update/delete."""
 
-    def __init__(self, db_url: str = "sqlite:///audit_log.db") -> None:
+    def __init__(self, db_url: str = "sqlite:///audit_log.db", *, initialize_schema: bool = True) -> None:
         self._engine = create_engine(db_url, echo=False)
-        AuditBase.metadata.create_all(self._engine)
+        if initialize_schema:
+            AuditBase.metadata.create_all(self._engine)
 
     def append(self, event: AuditEvent) -> None:
         with Session(self._engine) as session:

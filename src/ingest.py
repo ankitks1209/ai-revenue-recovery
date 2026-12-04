@@ -1,15 +1,17 @@
 import pandas as pd
-from src.database import SessionLocal, FailedPayment, init_db
+from src.database import SessionLocal, FailedPayment, init_db, Base, engine
 from src.generator import generate_failed_payments
 from src.config import RANDOM_SEED
 
-def load_failed_payments_to_db(count: int = 60, seed: int = RANDOM_SEED):
+def load_failed_payments_to_db(count: int = 60, seed: int = RANDOM_SEED, *, reset: bool = False):
     """
     Generate synthetic failed payments, load them into a pandas DataFrame,
     sanity check the category and recoverable flag counts, and commit to SQLAlchemy database.
     """
-    # Initialize DB (creates/recreates tables)
-    init_db()
+    if reset:
+        init_db()
+    else:
+        Base.metadata.create_all(bind=engine)
 
     # Generate records (dict list)
     records = generate_failed_payments(count=count, seed=seed)
