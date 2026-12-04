@@ -156,21 +156,21 @@ def filter_recovery_queue(
     return result
 
 
-DEMO_PAYMENTS_URL = "sqlite:///demo_failed_payments.db"
-DEMO_AUDIT_URL = "sqlite:///demo_audit_log.db"
+DEMO_PAYMENTS_URL = "sqlite:///file:demo_failed_payments.db?mode=ro&uri=true"
+DEMO_AUDIT_URL = "sqlite:///file:demo_audit_log.db?mode=ro&uri=true"
+
+
+def _dashboard_repositories():
+    if os.getenv("DEMO_MODE") == "1":
+        sessions = sessionmaker(bind=create_engine(DEMO_PAYMENTS_URL))
+        return SQLiteFailedPaymentRepository(sessions), AuditLogRepository(
+            db_url=DEMO_AUDIT_URL, initialize_schema=False
+        )
+    return SQLiteFailedPaymentRepository(), AuditLogRepository()
 
 
 def load_metrics() -> DashboardMetrics:
-    """Simple read-only flow: repos -> BuildDashboardData -> DashboardMetrics."""
-    if os.getenv("DEMO_MODE") == "1":
-        # Read-only selection of demo DBs — never seeds/writes.
-        p_engine = create_engine(DEMO_PAYMENTS_URL, echo=False)
-        PSess = sessionmaker(bind=p_engine, autoflush=False, autocommit=False)
-        payment_repo = SQLiteFailedPaymentRepository(session_factory=PSess)
-        audit_repo = AuditLogRepository(db_url=DEMO_AUDIT_URL)
-    else:
-        payment_repo = SQLiteFailedPaymentRepository()
-        audit_repo = AuditLogRepository()
+    payment_repo, audit_repo = _dashboard_repositories()
     aggregator = MetricsAggregator()
     builder = BuildDashboardData(
         payment_repository=payment_repo,
@@ -182,18 +182,16 @@ def load_metrics() -> DashboardMetrics:
 
 def load_recovery_queue() -> RecoveryQueue:
     """Read-only queue load — same repo factory as load_metrics, no KPI mutation."""
+    payment_repo, audit_repo = _dashboard_repositories()
     if os.getenv("DEMO_MODE") == "1":
-        p_engine = create_engine(DEMO_PAYMENTS_URL, echo=False)
-        PSess = sessionmaker(bind=p_engine, autoflush=False, autocommit=False)
-        payment_repo = SQLiteFailedPaymentRepository(session_factory=PSess)
-        audit_repo = AuditLogRepository(db_url=DEMO_AUDIT_URL)
+        # Replay snapshots derive queue state from their persisted batch outcomes.
+        lifecycle_repo = None
     else:
-        payment_repo = SQLiteFailedPaymentRepository()
-        audit_repo = AuditLogRepository()
+        lifecycle_repo = RecoveryLifecycleRepository()
     service = GetRecoveryQueue(
         payment_repository=payment_repo,
         audit_repository=audit_repo,
-        lifecycle_repository=RecoveryLifecycleRepository(),
+        lifecycle_repository=lifecycle_repo,
     )
     return service.run()
 
@@ -453,78 +451,79 @@ def _render_dashboard() -> None:
             if len(q_filtered) != len(queue.rows):
                 st.caption(f"Showing {len(q_filtered)} of {len(queue.rows)} queue entries — headline KPIs remain batch-wide")
 
-            st.markdown("### Operator action")
-            txn_options = [r.txn_id for r in q_filtered]
-            selected_txn = st.selectbox("Transaction", txn_options, key="decision_txn")
+            if not mode_is_demo:
+                st.markdown("### Operator action")
+                txn_options = [r.txn_id for r in q_filtered]
+                selected_txn = st.selectbox("Transaction", txn_options, key="decision_txn")
 
-            decision = st.selectbox("Decision", ["approve", "reject"], key="decision_kind")
-            decision_reason = st.text_input("Reason", key="decision_reason")
-            if st.button("Submit decision", key="submit_decision"):
-                try:
-                    if decision == "approve":
-                        decide_result = DecideRecovery().decide(selected_txn, decision, decision_reason)
-                        if decide_result.applied and decide_result.lifecycle_state.value == "APPROVED":
-                            exec_result = ExecuteApprovedRecovery().execute(selected_txn)
-                            if exec_result.success:
-                                st.session_state["decision_message"] = (
-                                    "success",
-                                    f"Payment Link created: {exec_result.gateway_reference}",
-                                )
-                            elif exec_result.duplicate:
-                                st.session_state["decision_message"] = (
-                                    "warning",
-                                    f"Already processed: {exec_result.reason}",
-                                )
-                            elif exec_result.lifecycle_state.value == "ESCALATED":
-                                st.session_state["decision_message"] = (
-                                    "warning",
-                                    f"Escalated: {exec_result.reason}",
-                                )
-                            elif exec_result.lifecycle_state.value == "FAILED":
-                                st.session_state["decision_message"] = (
-                                    "error",
-                                    f"Payment Link creation failed: {exec_result.reason}",
-                                )
+                decision = st.selectbox("Decision", ["approve", "reject"], key="decision_kind")
+                decision_reason = st.text_input("Reason", key="decision_reason")
+                if st.button("Submit decision", key="submit_decision"):
+                    try:
+                        if decision == "approve":
+                            decide_result = DecideRecovery().decide(selected_txn, decision, decision_reason)
+                            if decide_result.applied and decide_result.lifecycle_state.value == "APPROVED":
+                                exec_result = ExecuteApprovedRecovery().execute(selected_txn)
+                                if exec_result.success:
+                                    st.session_state["decision_message"] = (
+                                        "success",
+                                        f"Payment Link created: {exec_result.gateway_reference}",
+                                    )
+                                elif exec_result.duplicate:
+                                    st.session_state["decision_message"] = (
+                                        "warning",
+                                        f"Already processed: {exec_result.reason}",
+                                    )
+                                elif exec_result.lifecycle_state.value == "ESCALATED":
+                                    st.session_state["decision_message"] = (
+                                        "warning",
+                                        f"Escalated: {exec_result.reason}",
+                                    )
+                                elif exec_result.lifecycle_state.value == "FAILED":
+                                    st.session_state["decision_message"] = (
+                                        "error",
+                                        f"Payment Link creation failed: {exec_result.reason}",
+                                    )
+                                else:
+                                    st.session_state["decision_message"] = (
+                                        "info",
+                                        f"Decision recorded: {exec_result.reason}",
+                                    )
                             else:
                                 st.session_state["decision_message"] = (
                                     "info",
-                                    f"Decision recorded: {exec_result.reason}",
+                                    f"Decision recorded: {decide_result.reason}",
                                 )
                         else:
-                            st.session_state["decision_message"] = (
-                                "info",
-                                f"Decision recorded: {decide_result.reason}",
-                            )
+                            DecideRecovery().decide(selected_txn, decision, decision_reason)
+                            st.session_state["decision_message"] = ("success", "Decision recorded.")
+                        if "decision_message" in st.session_state:
+                            level, message = st.session_state["decision_message"]
+
+                            if level == "success":
+                                st.success(message)
+                            elif level == "warning":
+                                st.warning(message)
+                            elif level == "error":
+                                st.error(message)
+                            else:
+                                st.info(message)
+
+                        st.rerun()
+                    except Exception as exc:  # noqa: BLE001
+                        st.error(f"Decision failed: {exc}")
+
+                # Render the persisted operator result after the decision path.
+                if "decision_message" in st.session_state:
+                    level, message = st.session_state.pop("decision_message")
+                    if level == "success":
+                        st.success(message)
+                    elif level == "warning":
+                        st.warning(message)
+                    elif level == "error":
+                        st.error(message)
                     else:
-                        DecideRecovery().decide(selected_txn, decision, decision_reason)
-                        st.session_state["decision_message"] = ("success", "Decision recorded.")
-                    if "decision_message" in st.session_state:
-                        level, message = st.session_state["decision_message"]
-
-                        if level == "success":
-                            st.success(message)
-                        elif level == "warning":
-                            st.warning(message)
-                        elif level == "error":
-                            st.error(message)
-                        else:
-                            st.info(message)
-
-                    st.rerun()
-                except Exception as exc:  # noqa: BLE001
-                    st.error(f"Decision failed: {exc}")
-
-            # Render the persisted operator result after the decision path.
-            if "decision_message" in st.session_state:
-                level, message = st.session_state.pop("decision_message")
-                if level == "success":
-                    st.success(message)
-                elif level == "warning":
-                    st.warning(message)
-                elif level == "error":
-                    st.error(message)
-                else:
-                    st.info(message)
+                        st.info(message)
 
     # Graceful-failure panel — compact proof that hard fraud is never retried.
     st.subheader("Graceful failure / Safety guardrails")

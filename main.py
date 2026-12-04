@@ -1,4 +1,5 @@
 import argparse
+from sqlalchemy.exc import SQLAlchemyError
 import os
 from pathlib import Path
 from src.config import RANDOM_SEED
@@ -24,8 +25,6 @@ def is_db_initialized() -> bool:
     try:
         count = session.query(FailedPayment).count()
         return count > 0
-    except Exception:
-        return False
     finally:
         session.close()
 
@@ -55,10 +54,13 @@ def main():
     print("==================================================")
 
     # 1. Database safety and initialization
-    db_ready = is_db_initialized()
+    try:
+        db_ready = is_db_initialized()
+    except SQLAlchemyError as exc:
+        parser.exit(1, f"Cannot read the payments database. Seeding stopped ({type(exc).__name__}).\n")
     if args.reset:
         print("\n[Safe-Guard] '--reset' flag provided. Dropping tables and seeding fresh demo dataset...")
-        load_failed_payments_to_db(count=args.count, seed=args.seed)
+        load_failed_payments_to_db(count=args.count, seed=args.seed, reset=True)
     elif not db_ready:
         print("\n[Safe-Guard] Database is uninitialized or empty. Seeding a fresh demo dataset...")
         load_failed_payments_to_db(count=args.count, seed=args.seed)
